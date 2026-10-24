@@ -1,168 +1,97 @@
-# 📱 客户端接入与 Sub-Store 指南 (Client Integration)
+# 04. 客户端接入与 Sub-Store 指南 (Client Integration)
 
-**EdgeTunnel Gateway** 担当局域网统一透明出口网关的角色。内网客户端只需将原本直连 Cloudflare 公网的流量指向局域网网关 IP（如 `10.10.10.35`），即可实现由网关集中调度、优选直连、容错重试与多账户平摊。
-
----
-
-## ⚠️ 1. 核心接入铁律：为什么客户端必须设置 `tls: false`？
-
-在配置任何客户端节点时，**必须将 TLS 关闭（`tls: false` 或 `security: none`）**：
-
-- **物理机理**：客户端发起请求直连的是局域网内的网关设备（`10.10.10.35`），内网不存在合法的公网 TLS 证书；
-- **真实加密位置**：真正的 TLS 1.3 / HTTP/2 加密握手发生在**网关出站连接 Cloudflare 边缘服务器**时，由网关全权负责以真实的 Worker / Pages 域名建立最强加密传输；
-- **零安全隐患**：如果客户端直连网关开启了 TLS，会导致局域网证书握手失败报错（`certificate has expired` 或 `self-signed`）。
+客户端与 `edt-gateway` 之间的核心协议理念为：**内网明文传输（`tls: false`）+ 路径携带 `prefer=优选IP:端口` 参数**。真实的 TLS 1.3 / HTTP/2 握手由网关在公网出站阶段自动与 Cloudflare 边缘服务器建立。
 
 ---
 
-## 🛠️ 2. Sub-Store 订阅节点全自动转换脚本
+## 一、 Mihomo (Clash Meta) 节点配置范例
 
-本项目自带 `substore-operator.js` 脚本，无需手动逐个修改节点，可在 [Sub-Store](https://github.com/sub-store-org/Sub-Store) 中实现一键全自动化转换！
+在 Mihomo 配置文件的 `proxies` 列表中添加：
 
-### 脚本工作原理
-1. 提取节点原有的优选服务器（域名或 IP+端口），转换为 `prefer=ip:port` 追加在 URL 路径末尾；
-2. 将节点服务器地址指向内网网关 **`10.10.10.35`**；
-3. **协议自动分流**：WS 节点分流至 **`8787`**，XHTTP 节点分流至 **`8788`**；
-4. 将节点 `tls` 设置为 `false`，并自动清洗路径尾部多余斜杠，完整保留节点原有的 Host、UUID 等所有自定义伪装参数。
-
-### 配置步骤
-1. 打开 Sub-Store Web 控制台；
-2. 进入目标订阅（或组合订阅），添加 **Script Operator (脚本操作)**；
-3. 将网关 Web 控制台【客户端配置】选项卡中的 JS 代码复制粘贴到脚本编辑框中（或直接引用仓库中的 `substore-operator.js`）；
-4. 保存订阅，客户端拉取到的节点即可全自动对接到局域网网关！
-
-```javascript
-/**
- * Sub-Store 节点转换操作脚本示例
- */
-function operator(proxies, targetPlatform) {
-    const LOCAL_GATEWAY_IP = '10.10.10.35'; // 替换为你的网关局域网 IP
-    const PORT_WS = 8787;
-    const PORT_XHTTP = 8788;
-
-    return proxies.map(proxy => {
-        if (proxy.type && proxy.type.toLowerCase() === 'vless') {
-            const originalServer = String(proxy.server || '').trim().replace(/\/+$/, '');
-            const originalPort = proxy.port || 443;
-            const prefer = originalPort === 443 ? originalServer : `${originalServer}:${originalPort}`;
-
-            const isXhttp = (proxy.network && (proxy.network.toLowerCase() === 'xhttp' || proxy.network.toLowerCase() === 'splithttp')) ||
-                            proxy['xhttp-opts'] || proxy['splithttp-opts'];
-
-            proxy.server = LOCAL_GATEWAY_IP;
-            proxy.port = isXhttp ? PORT_XHTTP : PORT_WS;
-
-            proxy.tls = false;
-            delete proxy.sni;
-            delete proxy.ech;
-            delete proxy.fingerprint;
-            delete proxy.alpn;
-
-            const appendPrefer = (p) => {
-                if (!p) return `/?prefer=${encodeURIComponent(prefer)}`;
-                const cleanP = p.replace(/\/+$/, '');
-                return cleanP.includes('?') 
-                    ? `${cleanP}&prefer=${encodeURIComponent(prefer)}` 
-                    : `${cleanP}?prefer=${encodeURIComponent(prefer)}`;
-            };
-
-            if (proxy['ws-opts']) proxy['ws-opts'].path = appendPrefer(proxy['ws-opts'].path);
-            if (proxy['xhttp-opts']) proxy['xhttp-opts'].path = appendPrefer(proxy['xhttp-opts'].path);
-            if (proxy['splithttp-opts']) proxy['splithttp-opts'].path = appendPrefer(proxy['splithttp-opts'].path);
-        }
-        return proxy;
-    });
-}
-```
-
----
-
-## 📄 3. 典型客户端配置模板
-
-### ① Mihomo (Clash Meta) 配置模板
-
-#### 🔶 XHTTP Worker 节点 (端口 8788)
+### 1. Worker (XHTTP / H2C) 节点 (连接 8788 端口)
 ```yaml
 proxies:
-  - name: "[GW] 优选节点-XHTTP"
+  - name: "Edge-Worker-直连优选"
     type: vless
-    server: 10.10.10.35     # 网关局域网 IP
-    port: 8788              # XHTTP 双模监听端口
-    uuid: 00000000-0000-0000-0000-000000000000
-    udp: true
-    tls: false              # 必须为 false
+    server: 10.10.10.6        # 部署了 edt-gateway 的软路由局域网 IP
+    port: 8788                # Worker 专属双模端口
+    uuid: "your-uuid-here"
     network: xhttp
+    tls: false                # 内网连接必须设为 false！
+    udp: true
     xhttp-opts:
-      host: lb.example.com  # 伪装 Host 保留
-      # 携带 prefer=优选目标
-      path: /drama/html/album/proxyip=proxyip.example.com?ed=2560&prefer=cf.example.com
-      mode: stream-one
-      x-padding-obfs-mode: true
-      x-padding-key: your_key
-      x-padding-header: your_header
-      x-padding-placement: queryInHeader
-      x-padding-method: tokenish
-    encryption: none
+      mode: stream-up
+      path: "/?prefer=cf.090227.xyz:443"  # 指定想直连的优选 IP 与端口
 ```
 
-#### ⚡ WebSocket Pages 节点 (端口 8787)
+### 2. Pages (WebSocket) 节点 (连接 8787 端口)
 ```yaml
 proxies:
-  - name: "[GW] 优选节点-WS"
+  - name: "Edge-Pages-直连优选"
     type: vless
-    server: 10.10.10.35     # 网关局域网 IP
-    port: 8787              # WS 监听端口
-    uuid: 00000000-0000-0000-0000-000000000000
-    udp: true
-    tls: false              # 必须为 false
+    server: 10.10.10.6        # 部署了 edt-gateway 的软路由局域网 IP
+    port: 8787                # Pages 专属 WebSocket 端口
+    uuid: "your-uuid-here"
     network: ws
+    tls: false                # 内网连接必须设为 false！
+    udp: true
     ws-opts:
-      path: /redirect.html/about/library/proxyip=104.16.1.1:443?prefer=104.16.1.1:443
+      path: "/?prefer=104.16.80.1:443"     # 支持填写优选 IP 或域名
       headers:
-        Host: pglb.example.com
-    encryption: none
+        Host: "dummy.host"                 # 内网占位即可，网关出站自动重写为真实域名
 ```
 
 ---
 
-### ② v2rayN 客户端手动配置
+## 二、 v2rayN (Xray-core) 节点配置范例
 
-1. **协议选择**：VLESS；
-2. **地址 (Address)**：填入网关局域网 IP，如 `10.10.10.35`；
-3. **端口 (Port)**：
-   - 若使用 Worker XHTTP 协议，填 `8788`；
-   - 若使用 Pages WebSocket 协议，填 `8787`；
-4. **传输协议 (Network)**：选择 `xhttp` 或 `ws`；
-5. **底层传输安全 (TLS)**：选择 `none`；
-6. **伪装域名 (Host)**：填入原节点 Host；
-7. **路径 (Path)**：在原路径尾部追加 `?prefer=你测速出的优选IP:端口`（若原路径已包含 `?`，则用 `&prefer=...`）。
+* **地址 (Address)**：`10.10.10.6` (网关局域网 IP)
+* **端口 (Port)**：`8788` (Worker) 或 `8787` (Pages)
+* **用户 ID (UUID)**：填写您的 EdgeTunnel 节点 UUID
+* **传输协议 (Network)**：`xhttp` 或 `ws`
+* **伪装类型 (Type)**：`none`
+* **伪装域名 (Host)**：可留空或随意填写
+* **路径 (Path)**：`/?prefer=cf.090227.xyz:443`
+* **传输安全 (TLS)**：`none` (**切勿开启 TLS**，公网 TLS 由网关出站负责)
 
 ---
 
-### ③ Sing-box 客户端 Outbound 配置片段
-```json
-{
-  "tag": "edgetunnel-out",
-  "type": "vless",
-  "server": "10.10.10.35",
-  "server_port": 8788,
-  "uuid": "00000000-0000-0000-0000-000000000000",
-  "transport": {
-    "type": "http",
-    "host": ["lb.example.com"],
-    "path": "/drama/html/album?prefer=104.16.1.1:443",
-    "method": "POST"
-  }
+## 三、 Sub-Store 动态优选节点脚本转换
+
+利用 Sub-Store 可以批量将原本直连 Cloudflare 域名的节点列表，转换为指向局域网 `edt-gateway` 负载均衡网关并附带多组不同优选 IP 的节点池。
+
+### 脚本逻辑参考 (JavaScript)：
+```javascript
+function operator(proxies) {
+  // 定义您测试表现最佳的一组优选 IP / 域名池
+  const preferServers = [
+    'cf.090227.xyz:443',
+    '104.16.1.1:443',
+    '162.159.192.1:443'
+  ];
+
+  const gatewayIP = '10.10.10.6';
+
+  return proxies.map((p, index) => {
+    const prefer = preferServers[index % preferServers.length];
+    
+    // 重定向至局域网网关
+    p.server = gatewayIP;
+    p.tls = false;
+
+    if (p.network === 'ws') {
+      p.port = 8787;
+      p['ws-opts'] = p['ws-opts'] || {};
+      p['ws-opts'].path = `/?prefer=${encodeURIComponent(prefer)}`;
+    } else {
+      p.port = 8788;
+      p['xhttp-opts'] = p['xhttp-opts'] || {};
+      p['xhttp-opts'].path = `/?prefer=${encodeURIComponent(prefer)}`;
+    }
+
+    p.name = `[EDT] ${p.name} -> ${prefer}`;
+    return p;
+  });
 }
 ```
-
----
-
-## 🎯 4. 架构职责解耦：优选 IP 故障快速切流哲学
-
-很多用户曾提出疑问：“网关在转发时，如果优选 IP 超时，网关要不要重试其他备用优选 IP？”
-
-网关的架构原则明确指出：**优选 IP 的故障切流彻底交由客户端（Mihomo / Clash）处理！**
-- **原因**：网关只掌握节点层面的信息。如果优选 IP 物理断开或网络丢包，若网关在同一个死 IP 上更换 Worker 域名死等重试，会导致客户端干等 20 多秒，严重拖垮网络体验；
-- **分工明确**：
-  1. **优选 IP 链路层故障（超时、拒绝连接、主机不可达）**：网关毫秒级快速断开，让上游 Mihomo 策略组秒级感知并自动无缝切流到备用优选节点；
-  2. **Worker 业务层阻断（1101 脚本崩溃、502 错误、429 配额耗尽）**：此时物理连接畅通，网关在后台利用 128KB 首包动态暂存无感切换备用后端。
+通过上述方式，无论客户端添加了多少个优选节点，所有流量均会汇总至 `edt-gateway` 统一执行平权轮询出站、熔断保护与实时流量统计。
